@@ -1,0 +1,7 @@
+/target
+/dist
+# 配布物に入れる ffmpeg (package.ps1 が写す。git には入れない)
+/ffmpeg/
+# 身内配布版のサーバー (例の servers.example.rs だけ入れる)
+/private/*
+!/private/servers.example.rs

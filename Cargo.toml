@@ -1,0 +1,54 @@
+[package]
+name = "easy-audio-streamer"
+version = "2.0.0"
+edition = "2024"
+description = "かんたん音声配信ソフト (Rust + GPUI 版): VRChat・TopazChat 向けのシンプルな音声配信ソフト"
+license = "Unlicense"
+publish = false
+
+[[bin]]
+name = "EasyAudioStreamer"
+path = "src/main.rs"
+
+[dependencies]
+# UI: ビルドと日本語の表示を確かめた組み合わせに固定する
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "6"
+rfd = "0.18"
+
+[features]
+# 身内配布版: private/servers.rs (git に入れない) のサーバーを一覧に出す
+private = []
+# 自己テスト用: `--screenshot <png>` で窓の中身を撮って終わる (配布物には入れない)
+selftest = ["gpui/test-support", "gpui_platform/test-support"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_Globalization",
+] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
