@@ -2,7 +2,7 @@
 //! 配信中の音声を AAC (CBR) にする。
 //!
 //! ffmpeg の `aac_at` は Mac 専用なので、Windows では「ffmpeg で取り込んだ PCM → ここで AAC (ADTS) → ffmpeg で `-c:a copy` で送る」
-//! とつなぐ (`stream.rs`)。DLL は配布できないので同梱せず、レジストリに登録された場所で見つかったときだけ使う。
+//! とつなぐ (`stream.rs`)。DLL は配布できないので同梱せず、利用者の PC にあるものを決まった場所から探す (`dll_dirs`)。
 //!
 //! 作者の別のプロジェクトの CoreAudio AAC の符号化 (ファイル向け) をもとに、
 //! ファイルではなく流れ (パイプ) を符号化するようにしたもの。
@@ -78,6 +78,8 @@ const fn fcc(s: &[u8; 4]) -> u32 {
 }
 
 struct Api {
+    /// 読み込んだ DLL の場所
+    path: PathBuf,
     new: FnNew,
     set: FnSet,
     get: FnGet,
@@ -85,7 +87,7 @@ struct Api {
     fill: FnFill,
     dispose: FnDispose,
 }
-// 関数ポインタだけなのでスレッドをまたいで使ってよい
+// 関数ポインタと場所だけなのでスレッドをまたいで使ってよい
 unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
@@ -107,26 +109,251 @@ fn reg_install_dir(sub: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..n])))
 }
 
-/// `CoreAudioToolbox.dll` の場所 (新しい構成は音楽管理ソフトのフォルダに直接、古い構成は共通のサポートのフォルダ)
+/// `Program Files` (`common` なら `Program Files\Common Files`)。環境変数ではなく OS に聞く
 #[cfg(windows)]
-pub fn dll_path() -> Option<PathBuf> {
-    ["SOFTWARE\\Apple Computer, Inc.\\iTunes", "SOFTWARE\\Apple Inc.\\Apple Application Support"]
-        .iter()
-        .filter_map(|k| reg_install_dir(k))
-        .map(|d| d.join("CoreAudioToolbox.dll"))
-        .find(|p| p.is_file())
+fn program_files(common: bool) -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_ProgramFiles, FOLDERID_ProgramFilesCommon, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    let id = if common { FOLDERID_ProgramFilesCommon } else { FOLDERID_ProgramFiles };
+    unsafe {
+        let p = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.map(PathBuf::from)
+    }
 }
-#[cfg(not(windows))]
-pub fn dll_path() -> Option<PathBuf> {
+
+/// `CoreAudioToolbox.dll` を探すフォルダ
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DllDir {
+    pub dir: PathBuf,
+    /// 誰でも書き込める場所なので、中の DLL の署名を確かめてから使う
+    pub verify: bool,
+}
+
+/// `CoreAudioToolbox.dll` を探す順
+///
+/// 1. レジストリ (音楽管理ソフト・共通のサポートの `InstallDir`)
+/// 2. Program Files の決まった場所 (`iTunes`、`Common Files\Apple\Apple Application Support`)
+/// 3. exe の隣の `QTfiles64` (中の DLL がすべて Apple か Microsoft の正しい署名のときだけ)
+///
+/// 1 と 2 は管理者しか書き込めない場所なので、そのまま読む。
+#[cfg(windows)]
+pub fn dll_dirs() -> Vec<DllDir> {
+    let mut dirs: Vec<DllDir> = Vec::new();
+    let mut push = |dir: PathBuf, verify: bool| {
+        let key = dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        if !dirs.iter().any(|d| d.dir.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase() == key) {
+            dirs.push(DllDir { dir, verify });
+        }
+    };
+    for k in ["SOFTWARE\\Apple Computer, Inc.\\iTunes", "SOFTWARE\\Apple Inc.\\Apple Application Support"] {
+        if let Some(d) = reg_install_dir(k) {
+            push(d, false);
+        }
+    }
+    if let Some(pf) = program_files(false) {
+        push(pf.join("iTunes"), false);
+    }
+    if let Some(cpf) = program_files(true) {
+        push(cpf.join("Apple").join("Apple Application Support"), false);
+    }
+    if let Some(exe_dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        push(exe_dir.join("QTfiles64"), true);
+    }
+    dirs
+}
+
+/// 署名を確かめるあいだと読み込むあいだ、DLL を書き換えられないように開いておく
+#[cfg(windows)]
+pub struct LockedDlls(#[allow(dead_code)] Vec<std::fs::File>);
+
+/// `dir` の中の DLL がすべて、Apple か Microsoft の正しい署名 (埋め込みか Windows のカタログ) か確かめる。
+/// そうなら、確かめた DLL を書き換えられないように開いたまま返す。署名の無いもの・壊れたものが 1 つでもあれば None
+#[cfg(windows)]
+pub fn verify_dir(dir: &std::path::Path) -> Option<LockedDlls> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()? {
+        let path = entry.ok()?.path();
+        let is_dll = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll"));
+        if !is_dll {
+            continue;
+        }
+        // 読むだけ・ほかからの書き込みと削除は止める (確かめたあとで差し替えられないように)
+        let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).ok()?;
+        match signer(&path, &file) {
+            Some(name) if TRUSTED_SIGNERS.contains(&name.as_str()) => files.push(file),
+            _ => return None,
+        }
+    }
+    (!files.is_empty()).then_some(LockedDlls(files))
+}
+
+/// 認める署名者 (証明書の組織名 `O=`)。Microsoft が再配布用に署名したもの (互換性の発行元など) も組織名は Microsoft Corporation
+#[cfg(windows)]
+const TRUSTED_SIGNERS: [&str; 2] = ["Apple Inc.", "Microsoft Corporation"];
+
+/// ファイルの署名が正しければ、署名者の組織名。埋め込みの署名を見て、無ければ Windows のカタログの署名を見る
+#[cfg(windows)]
+fn signer(path: &std::path::Path, file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::WinTrust::*;
+    let path_w = wide(&path.to_string_lossy());
+    let handle = HANDLE(file.as_raw_handle());
+    let mut info = WINTRUST_FILE_INFO {
+        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: windows::core::PCWSTR(path_w.as_ptr()),
+        hFile: handle,
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    if let Some(org) = verify_trust(WTD_CHOICE_FILE, WINTRUST_DATA_0 { pFile: &mut info }) {
+        return Some(org);
+    }
+    catalog_signer(&path_w, handle)
+}
+
+/// Windows のカタログに載っているファイル (Visual C++ のランタイムなど) の署名者の組織名
+#[cfg(windows)]
+fn catalog_signer(path_w: &[u16], handle: windows::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows::Win32::Security::Cryptography::Catalog::*;
+    use windows::Win32::Security::Cryptography::{BCRYPT_SHA1_ALGORITHM, BCRYPT_SHA256_ALGORITHM};
+    use windows::Win32::Security::WinTrust::*;
+    for alg in [BCRYPT_SHA256_ALGORITHM, BCRYPT_SHA1_ALGORITHM] {
+        unsafe {
+            let mut admin: isize = 0;
+            if CryptCATAdminAcquireContext2(&mut admin, None, alg, None, None).is_err() {
+                continue;
+            }
+            let mut found = None;
+            let mut size = 0u32;
+            let _ = CryptCATAdminCalcHashFromFileHandle2(admin, handle, &mut size, None, None);
+            let mut hash = vec![0u8; size as usize];
+            if size > 0 && CryptCATAdminCalcHashFromFileHandle2(admin, handle, &mut size, Some(hash.as_mut_ptr()), None).is_ok() {
+                hash.truncate(size as usize);
+                let tag = wide(&hash.iter().map(|b| format!("{b:02X}")).collect::<String>());
+                let mut cat = CryptCATAdminEnumCatalogFromHash(admin, &hash, None, None);
+                while cat != 0 && found.is_none() {
+                    let mut ci = CATALOG_INFO { cbStruct: std::mem::size_of::<CATALOG_INFO>() as u32, wszCatalogFile: [0; 260] };
+                    if CryptCATCatalogInfoFromContext(cat, &mut ci, 0).is_ok() {
+                        let mut info = WINTRUST_CATALOG_INFO {
+                            cbStruct: std::mem::size_of::<WINTRUST_CATALOG_INFO>() as u32,
+                            pcwszCatalogFilePath: windows::core::PCWSTR(ci.wszCatalogFile.as_ptr()),
+                            pcwszMemberTag: windows::core::PCWSTR(tag.as_ptr()),
+                            pcwszMemberFilePath: windows::core::PCWSTR(path_w.as_ptr()),
+                            hMemberFile: handle,
+                            pbCalculatedFileHash: hash.as_mut_ptr(),
+                            cbCalculatedFileHash: hash.len() as u32,
+                            hCatAdmin: admin,
+                            ..Default::default()
+                        };
+                        found = verify_trust(WTD_CHOICE_CATALOG, WINTRUST_DATA_0 { pCatalog: &mut info });
+                    }
+                    let mut prev = cat;
+                    cat = CryptCATAdminEnumCatalogFromHash(admin, &hash, None, Some(&mut prev));
+                    // 次を取ると前のものは放される (EnumCatalogFromHash の決まり)
+                }
+                if cat != 0 {
+                    let _ = CryptCATAdminReleaseCatalogContext(admin, cat, 0);
+                }
+            }
+            let _ = CryptCATAdminReleaseContext(admin, 0);
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
     None
+}
+
+/// WinVerifyTrust で確かめ、正しければ署名者の証明書の組織名を返す
+#[cfg(windows)]
+fn verify_trust(
+    choice: windows::Win32::Security::WinTrust::WINTRUST_DATA_UNION_CHOICE,
+    subject: windows::Win32::Security::WinTrust::WINTRUST_DATA_0,
+) -> Option<String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Security::Cryptography::{CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_ORGANIZATION_NAME};
+    use windows::Win32::Security::WinTrust::*;
+    let mut data = WINTRUST_DATA {
+        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        // 失効の確認はしない (ネットにつながず、起動を待たせない)
+        fdwRevocationChecks: WTD_REVOKE_NONE,
+        dwUnionChoice: choice,
+        Anonymous: subject,
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_REVOCATION_CHECK_NONE,
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    unsafe {
+        let status = WinVerifyTrust(HWND(-1isize as _), &mut action, &mut data as *mut _ as _);
+        let name = (status == 0)
+            .then(|| {
+                let prov = WTHelperProvDataFromStateData(data.hWVTStateData);
+                let sgnr = (!prov.is_null()).then(|| WTHelperGetProvSignerFromChain(prov, 0, false, 0)).filter(|p| !p.is_null())?;
+                let cert = WTHelperGetProvCertFromChain(sgnr, 0);
+                if cert.is_null() || (*cert).pCert.is_null() {
+                    return None;
+                }
+                let mut buf = [0u16; 256];
+                let n = CertGetNameStringW((*cert).pCert, CERT_NAME_ATTR_TYPE, 0, Some(szOID_ORGANIZATION_NAME.0 as _), Some(&mut buf))
+                    as usize;
+                (n > 1).then(|| String::from_utf16_lossy(&buf[..n - 1]))
+            })
+            .flatten();
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(HWND(-1isize as _), &mut action, &mut data as *mut _ as _);
+        name
+    }
+}
+
+/// 読み込んだ `CoreAudioToolbox.dll` の場所
+pub fn dll_path() -> Option<PathBuf> {
+    api().map(|a| a.path.clone())
 }
 
 #[cfg(windows)]
 fn load() -> Option<Api> {
-    let path = dll_path()?;
+    for d in dll_dirs() {
+        let path = d.dir.join("CoreAudioToolbox.dll");
+        if !path.is_file() {
+            continue;
+        }
+        // 誰でも書き込める場所は、中の DLL をすべて確かめ、読み込み終わるまで書き換えられないようにしておく
+        let _locked = if d.verify {
+            match verify_dir(&d.dir) {
+                Some(l) => Some(l),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        if let Some(api) = load_from(&path) {
+            return Some(api);
+        }
+    }
+    None
+}
+
+/// テスト用: `path` の DLL を、アプリと同じやり方で読み込めて、使う関数がそろっているか
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn can_load(path: &std::path::Path) -> bool {
+    load_from(path).is_some()
+}
+
+#[cfg(windows)]
+fn load_from(path: &std::path::Path) -> Option<Api> {
+    // 一緒に読まれる DLL は、その DLL のフォルダと Windows のシステムのフォルダからだけ読む
+    // (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32。今いるフォルダや PATH は見ない)
+    const FLAGS: u32 = 0x100 | 0x800;
     unsafe {
-        // LOAD_WITH_ALTERED_SEARCH_PATH: DLL と同じフォルダの依存 DLL も読めるように
-        let h = LoadLibraryExW(wide(&path.to_string_lossy()).as_ptr(), std::ptr::null_mut(), 0x8);
+        let h = LoadLibraryExW(wide(&path.to_string_lossy()).as_ptr(), std::ptr::null_mut(), FLAGS);
         if h.is_null() {
             return None;
         }
@@ -135,6 +362,7 @@ fn load() -> Option<Api> {
             (!p.is_null()).then_some(p)
         };
         Some(Api {
+            path: path.to_path_buf(),
             new: std::mem::transmute::<*mut c_void, FnNew>(sym("AudioConverterNew")?),
             set: std::mem::transmute::<*mut c_void, FnSet>(sym("AudioConverterSetProperty")?),
             get: std::mem::transmute::<*mut c_void, FnGet>(sym("AudioConverterGetProperty")?),

@@ -19,6 +19,9 @@ VRChat・TopazChat などへ、PC の音声デバイスの音をかんたんに�
   AAC (高音質)    … 次のどちらかがあるときだけ出ます。
                     ・この PC に iTunes (Apple の音楽管理ソフト) が入っている → CoreAudio AAC (320 kbps)
                       (Apple のファイルはこのソフトに同梱していません。Apple が提供・保証するものではありません)
+                      iTunes を入れずに使う場合は、iTunes の CoreAudioToolbox.dll などを
+                      このソフトの隣の QTfiles64 フォルダに置きます。Apple か Microsoft の正しい署名の
+                      DLL だけのときに使います (ほかの DLL が混ざっていると使いません)。
                     ・libfdk_aac 入りの ffmpeg.exe に差し替えた
   AAC (並音質)    … ffmpeg の標準の AAC (320 kbps)。
 

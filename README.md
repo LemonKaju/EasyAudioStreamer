@@ -45,12 +45,30 @@ ffmpeg.exe は次の順に探す: 環境変数 `EASY_AUDIO_STREAMER_FFMPEG` → 
 
 「AAC (高音質)」は次の順に、使えるものを使う (どれも無ければ「AAC (並音質)」= ffmpeg の aac 320 kbps)。
 
-1. **CoreAudio AAC (CBR 320 kbps)**: この PC に音楽管理ソフト (iTunes) が入っていて `CoreAudioToolbox.dll` がレジストリから見つかるとき。
+1. **CoreAudio AAC (CBR 320 kbps)**: この PC に `CoreAudioToolbox.dll` (音楽管理ソフト (iTunes) が入れるもの) が見つかるとき (下の「CoreAudioToolbox.dll の探し方」)。
    DLL は同梱しない。ffmpeg の `aac_at` は Mac 専用なので、「取り込みの ffmpeg (PCM) → このソフトで AAC → 送り出しの ffmpeg (`-c:a copy`)」とつなぐ
    (`src/coreaudio.rs`・`src/stream.rs`。作者の別のプロジェクトの CoreAudio AAC の符号化をもとにした)。
 2. **libfdk_aac**: 差し替えた ffmpeg.exe に入っているとき (512 kbps、VRCDN は 320 kbps)。
 
 PCM (RTSP) は今までどおり ffmpeg 1 つで送る。
+
+CoreAudioToolbox.dll の探し方 (`src/coreaudio.rs` の `dll_dirs`。見つかった最初のものを使う):
+
+1. レジストリ (音楽管理ソフト・共通のサポートの `InstallDir`)
+2. Program Files の決まった場所 (`iTunes`、`Common Files\Apple\Apple Application Support`。場所は環境変数ではなく OS に聞く)
+3. exe の隣の `QTfiles64` (音楽管理ソフトを入れずに、DLL だけを置いて使う場合)
+
+悪意のある DLL を読まないための対策:
+
+- 1 と 2 は管理者しか書き込めない場所なので、そのまま読む。
+- 3 の `QTfiles64` は誰でも書き込める場所なので、フォルダの中の DLL が 1 つ残らず Apple か Microsoft の正しい署名 (埋め込みの署名か、Windows のカタログの署名。証明書の組織名で見る) のときだけ使う。
+  署名の無いもの・書き換えられたもの・ほかの会社の署名のものが 1 つでもあれば、そのフォルダは使わない。
+  確かめてから読み込み終わるまでは、DLL を書き換えられないように開いたままにする。失効の確認はしない (起動を待たせないため)。
+- 一緒に読まれる DLL は、その DLL のフォルダと Windows のシステムのフォルダからだけ読む (`LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`)。
+- `QTfiles64` に置くのは、音楽管理ソフトのフォルダの `ASL.dll`・`CoreAudioToolbox.dll`・`CoreFoundation.dll`・`icudt62.dll`・`libdispatch.dll`・`libicuin.dll`・`libicuuc.dll`・`objc.dll`
+  (Visual C++ のランタイムの `msvcp140.dll`・`vcruntime140.dll`・`vcruntime140_1.dll` は、置いても置かなくてもよい)。
+  フォルダごと写すと、ほかの会社 (Gracenote) の署名の DLL が混ざって使われない。
+- テストは `tests/dll_trust.rs` (正しい署名・署名なし・1 バイト書き換え・ほかの会社の署名・空のフォルダ)。
 
 CoreAudio AAC の失敗の扱い (`src/coreaudio.rs`・`src/stream.rs`):
 

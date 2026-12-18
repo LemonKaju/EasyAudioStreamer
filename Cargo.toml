@@ -1,6 +1,6 @@
 [package]
 name = "easy-audio-streamer"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 description = "かんたん音声配信ソフト (Rust + GPUI 版): VRChat・TopazChat 向けのシンプルな音声配信ソフト"
 license = "Unlicense"
@@ -42,6 +42,12 @@ windows = { version = "0.62", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_Globalization",
+    "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Cryptography_Catalog",
+    "Win32_Security_Cryptography_Sip",
+    "Win32_UI_Shell",
+    "Win32_System_Com",
 ] }
 
 [build-dependencies]
